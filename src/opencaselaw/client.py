@@ -92,9 +92,6 @@ class OpenCaseLawClient:
                 time.sleep(self.rate_limit_delay - elapsed)
         self._last_request_time = time.monotonic()
 
-    def _url(self, path: str) -> str:
-        return f"{self.base_url}{path}"
-
     def _limit(self, value: int | None) -> int:
         return self.config.default_limit if value is None else value
 
@@ -116,7 +113,7 @@ class OpenCaseLawClient:
         }
         if timeout is not None:
             request_kwargs["timeout"] = timeout
-        response = self._client.request(method, self._url(path), **request_kwargs)
+        response = self._client.request(method, f"{self.base_url}{path}", **request_kwargs)
         response.raise_for_status()
         return response
 
@@ -127,14 +124,11 @@ class OpenCaseLawClient:
         params: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        data = self._request("GET", path, params=params, timeout=timeout).json()
-        if not isinstance(data, dict):
-            raise ValueError(f"Expected JSON object from {path}")
-        _raise_application_error(data)
-        return data
+        return self._request_json("GET", path, params=params, timeout=timeout)
 
-    def _post_json(
+    def _request_json(
         self,
+        method: str,
         path: str,
         *,
         params: dict[str, Any] | None = None,
@@ -142,7 +136,7 @@ class OpenCaseLawClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         data = self._request(
-            "POST",
+            method,
             path,
             params=params,
             json_data=json_data,
@@ -152,14 +146,6 @@ class OpenCaseLawClient:
             raise ValueError(f"Expected JSON object from {path}")
         _raise_application_error(data)
         return data
-
-    def _get_bytes(
-        self,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-    ) -> bytes:
-        return self._request("GET", path, params=params).content
 
     def _get_text(
         self,
@@ -233,11 +219,14 @@ class OpenCaseLawClient:
         if "/" in decision_id:
             lookup = self.lookup(q=decision_id, exact=True, limit=25)
             hits = lookup.get("results")
+            partial = lookup.get("partial")
+            exact = lookup.get("exact")
+            total = lookup.get("total")
             if (
-                (lookup.get("partial") is not None and lookup.get("partial") is not False)
-                or (lookup.get("exact") is not None and lookup.get("exact") is not True)
-                or type(lookup.get("total")) is not int
-                or lookup.get("total") != 1
+                (partial is not None and partial is not False)
+                or (exact is not None and exact is not True)
+                or type(total) is not int
+                or total != 1
                 or not isinstance(hits, list)
                 or len(hits) != 1
             ):
@@ -580,7 +569,8 @@ class OpenCaseLawClient:
         client_redactor_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Audit a draft for invalid citations."""
-        return self._post_json(
+        return self._request_json(
+            "POST",
             "/attest",
             json_data=_params(
                 redacted_text=redacted_text,
@@ -599,7 +589,8 @@ class OpenCaseLawClient:
         pinpoint: str | None = None,
     ) -> dict[str, Any]:
         """Verify whether a decision supports a legal claim."""
-        return self._post_json(
+        return self._request_json(
+            "POST",
             "/verify-claim",
             json_data=_params(
                 claim=claim,
@@ -622,7 +613,8 @@ class OpenCaseLawClient:
         request_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Draft a research-only mock decision outline."""
-        return self._post_json(
+        return self._request_json(
+            "POST",
             "/mock-decision",
             json_data=_params(
                 facts=facts,
@@ -753,11 +745,11 @@ class OpenCaseLawClient:
 
     def export_docx(self, decision_id: str) -> bytes:
         """Download a decision as a Word document."""
-        return self._get_bytes(f"/decisions/{_quote_segment(decision_id)}/export.docx")
+        return self._request("GET", f"/decisions/{_quote_segment(decision_id)}/export.docx").content
 
     def export_pdf(self, decision_id: str) -> bytes:
         """Download a decision as a PDF."""
-        return self._get_bytes(f"/decisions/{_quote_segment(decision_id)}/export.pdf")
+        return self._request("GET", f"/decisions/{_quote_segment(decision_id)}/export.pdf").content
 
     def export_bib(self, decision_id: str) -> str:
         """Download a decision as a BibTeX entry."""
@@ -810,7 +802,8 @@ class OpenCaseLawClient:
             OpenCaseLawToolError: The server marks the HTTP 200 payload as an error.
             httpx.HTTPStatusError: The HTTP request fails (including 404 or 422).
         """
-        return self._post_json(
+        return self._request_json(
+            "POST",
             f"/tool/{_quote_segment(name)}",
             json_data={} if arguments is None else arguments,
             timeout=request_timeout,

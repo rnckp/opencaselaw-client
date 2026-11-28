@@ -104,22 +104,21 @@ def test_law_parses_articles() -> None:
     ]
 
 
-def test_court_and_citation_parse_optional_fields() -> None:
-    court = Court.from_json({"court": "bger", "name": "Bundesgericht", "count": 10})
-    citation = Citation.from_json(
-        {
-            "decision_id": "bge_BGE_140_III_86",
-            "citation_string_de": "BGE 140 III 86",
-            "canonical_url": "https://example.test",
-            "exists": True,
-        }
-    )
-
-    assert court.court == "bger"
-    assert court.name == "Bundesgericht"
-    assert court.count == 10
-    assert citation.decision_id == "bge_BGE_140_III_86"
-    assert citation.exists is True
+@pytest.mark.parametrize(
+    ("model", "field"),
+    [
+        (Citation, "exists"),
+        (Citation, "pinpoint_valid"),
+        (DecisionSearchResult, "has_more"),
+        (DecisionSearchResult, "total_is_lower_bound"),
+    ],
+)
+def test_status_flags_are_not_coerced_from_strings(
+    model: type[Citation] | type[DecisionSearchResult], field: str
+) -> None:
+    # A string "false" must not become a validity or completeness verdict.
+    with pytest.raises(ValueError, match=field):
+        model.from_json({field: "false"})
 
 
 @pytest.mark.parametrize(

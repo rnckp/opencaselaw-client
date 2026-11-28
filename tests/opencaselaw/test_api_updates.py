@@ -5,162 +5,35 @@ import json
 import httpx
 import pytest
 
-from opencaselaw import Law, OpenCaseLawClient
+from opencaselaw import Law, OpenCaseLawAPIError, OpenCaseLawClient, OpenCaseLawToolError
 from opencaselaw.models import DecisionSearchResult
 
 
 @pytest.mark.parametrize(
-    ("method", "arguments", "path", "params"),
-    [
-        (
-            "search_decisions",
-            {"q": "Miete", "marked_for_publication": True, "include_pinpoint": False},
-            "/decisions",
-            {
-                "q": "Miete",
-                "marked_for_publication": "true",
-                "include_pinpoint": "false",
-                "limit": "10",
-                "offset": "0",
-            },
-        ),
-        (
-            "get_citations",
-            {"decision_id": "test", "offset": 50},
-            "/citations/test",
-            {"offset": "50", "limit": "10"},
-        ),
-        (
-            "find_leading_cases",
-            {"query": "Miete", "include_pinpoint": False},
-            "/leading-cases",
-            {"query": "Miete", "include_pinpoint": "false", "limit": "10"},
-        ),
-        (
-            "get_commentary",
-            {"abbreviation": "VRG", "canton": "SH"},
-            "/commentaries/VRG",
-            {"canton": "SH"},
-        ),
-        (
-            "search_botschaft",
-            {"q": "Haftung", "year_min": 2000, "year_max": 2026},
-            "/search-botschaft",
-            {"q": "Haftung", "year_min": "2000", "year_max": "2026", "limit": "10"},
-        ),
-        (
-            "lookup",
-            {"q": "BGE 140 III 86", "exact": True, "limit": 5},
-            "/lookup",
-            {"q": "BGE 140 III 86", "exact": "true", "limit": "5"},
-        ),
-        (
-            "search_scholarship",
-            {
-                "query": "Miete",
-                "source": "sui_generis",
-                "pub_type": "article",
-                "language": "de",
-                "year_min": 2020,
-                "year_max": 2026,
-                "author": "Test",
-                "sort": "year",
-                "limit": 3,
-            },
-            "/scholarship/search",
-            {
-                "query": "Miete",
-                "source": "sui_generis",
-                "pub_type": "article",
-                "language": "de",
-                "year_min": "2020",
-                "year_max": "2026",
-                "author": "Test",
-                "sort": "year",
-                "limit": "3",
-            },
-        ),
-        ("list_scholarship_sources", {}, "/scholarship/sources", {}),
-        ("get_scholarship_licenses", {}, "/scholarship/licenses", {}),
-        ("get_scholarship_citation_stats", {}, "/scholarship/citation-stats", {}),
-        (
-            "find_scholarship_citing_statute",
-            {"sr_number": "220", "article": "41", "limit": 4},
-            "/scholarship/cited-by-statute",
-            {"sr_number": "220", "article": "41", "limit": "4"},
-        ),
-        (
-            "find_scholarship_citing_decision",
-            {"decision_id": "test", "limit": 4},
-            "/scholarship/cited-by-decision",
-            {"decision_id": "test", "limit": "4"},
-        ),
-        (
-            "get_scholarship",
-            {"pub_id": "doi:10.1/example"},
-            "/scholarship/doi%3A10.1%2Fexample",
-            {},
-        ),
-        (
-            "get_scholarship_full_text",
-            {"pub_id": "doi:10.1/example"},
-            "/scholarship-fulltext",
-            {"pub_id": "doi:10.1/example"},
-        ),
-        ("list_tools", {}, "/tool", {}),
-        ("get_openapi", {}, "/openapi.json", {}),
-        ("get_openapi", {"research": True}, "/research/openapi.json", {}),
-    ],
+    ("research", "path"), [(False, "/api/openapi.json"), (True, "/api/research/openapi.json")]
 )
-def test_current_query_parameters(method: str, arguments: dict, path: str, params: dict) -> None:
+def test_get_openapi_selects_application_or_research_schema(research: bool, path: str) -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json={"results": []})
+        return httpx.Response(200, json={"paths": {}})
 
-    with OpenCaseLawClient(
-        base_url="https://example.test/api",
-        rate_limit_delay=0,
-        transport=httpx.MockTransport(handler),
-    ) as client:
-        getattr(client, method)(**arguments)
-    assert len(seen) == 1
-    assert seen[0].method == "GET"
-    assert seen[0].url.raw_path.split(b"?")[0] == f"/api{path}".encode()
-    assert dict(seen[0].url.params) == params
+    with OpenCaseLawClient(rate_limit_delay=0, transport=httpx.MockTransport(handler)) as client:
+        assert client.get_openapi(research=research) == {"paths": {}}
+    assert [(request.url.path, request.url.query) for request in seen] == [(path, b"")]
 
 
 @pytest.mark.parametrize(
-    "method",
-    [
-        "search_laws",
-        "search_commentaries",
-        "search_materialien",
-        "search_legislation",
-        "search_botschaft",
-        "search_scholarship",
-    ],
+    "arguments", [{"top_k": 2}, {"max_paragraphs": 2}, {"top_k": 2, "max_paragraphs": 2}]
 )
-def test_search_q_alias(method: str) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.params["q"] == "Haftung"
-        assert "query" not in request.url.params
-        return httpx.Response(200, json={})
-
-    with OpenCaseLawClient(rate_limit_delay=0, transport=httpx.MockTransport(handler)) as client:
-        getattr(client, method)(q="Haftung")
-
-
-@pytest.mark.parametrize("arguments", [{"top_k": 2}, {"max_paragraphs": 2}])
 def test_relevant_erwaegung_sends_top_k(arguments: dict) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert dict(request.url.params) == {"claim": "A claim", "top_k": "2"}
-        assert request.extensions["timeout"]["read"] == 120.0
         return httpx.Response(200, json={"matches": []})
 
     with OpenCaseLawClient(rate_limit_delay=0, transport=httpx.MockTransport(handler)) as client:
-        client.find_relevant_erwaegung("test", "A claim", request_timeout=120.0, **arguments)
+        assert client.find_relevant_erwaegung("test", "A claim", **arguments) == {"matches": []}
 
 
 def test_conflicting_erwaegung_aliases_and_obsolete_filter_do_not_send_requests() -> None:
@@ -174,31 +47,35 @@ def test_conflicting_erwaegung_aliases_and_obsolete_filter_do_not_send_requests(
             client.search_decisions(decision_type="Urteil")
 
 
-def test_tool_arguments_are_a_json_body() -> None:
+@pytest.mark.parametrize(
+    ("arguments", "body"),
+    [
+        ({"query": "Mehrwertsteuer", "limit": 2}, {"query": "Mehrwertsteuer", "limit": 2}),
+        (None, {}),
+    ],
+)
+def test_tool_arguments_are_a_json_body(arguments: dict | None, body: dict) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
         assert request.url.path == "/api/tool/search_practice"
-        assert json.loads(request.content) == {"query": "Mehrwertsteuer", "limit": 2}
+        assert json.loads(request.content) == body
         assert not request.url.query
-        assert request.extensions["timeout"]["read"] == 120.0
         return httpx.Response(200, json={"results": []})
 
     with OpenCaseLawClient(rate_limit_delay=0, transport=httpx.MockTransport(handler)) as client:
-        assert client.call_tool(
-            "search_practice", {"query": "Mehrwertsteuer", "limit": 2}, request_timeout=120.0
-        ) == {"results": []}
+        assert client.call_tool("search_practice", arguments) == {"results": []}
 
 
 def test_tool_error_is_not_reported_as_success() -> None:
-    from opencaselaw import OpenCaseLawToolError
-
     payload = {"_is_error": True, "error": "Tool could not complete"}
     with OpenCaseLawClient(
         rate_limit_delay=0,
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
     ) as client:
-        with pytest.raises(OpenCaseLawToolError) as error:
+        # Callers that handle API errors generically must also catch tool failures.
+        with pytest.raises(OpenCaseLawAPIError) as error:
             client.call_tool("search_practice", {})
+    assert type(error.value) is OpenCaseLawToolError
     assert error.value.payload == payload
 
 

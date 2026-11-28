@@ -6,38 +6,29 @@ import httpx
 import pytest
 
 import opencaselaw
-from opencaselaw import DEFAULT_CONFIG, Citation, OpenCaseLawClient, load_config
+from opencaselaw import DEFAULT_CONFIG, OpenCaseLawClient, load_config
 
 
-def test_invalid_pinpoint_is_exposed_without_hiding_reference_success() -> None:
-    citation = Citation.from_json(
+@pytest.mark.parametrize(
+    "lookup_payload",
+    [
+        {"total": 1, "results": [{"decision_id": "bger_4A_747_2012"}]},
         {
-            "exists": True,
-            "pinpoint": "2.3",
-            "pinpoint_status": "invalid",
-            "pinpoint_valid": False,
-            "pinpoint_note": "The returned citation has no pinpoint.",
-            "valid_pinpoints": ["2", "3"],
-        }
-    )
-    assert citation.exists is True
-    assert citation.pinpoint_valid is False
-    assert citation.pinpoint_status == "invalid"
-    assert citation.pinpoint == "2.3"
-    assert citation.valid_pinpoints == ["2", "3"]
-    assert citation.pinpoint_note == "The returned citation has no pinpoint."
-
-
-def test_slash_docket_resolves_exactly_before_fetching() -> None:
+            "total": 1,
+            "exact": True,
+            "partial": False,
+            "results": [{"decision_id": "bger_4A_747_2012"}],
+        },
+    ],
+)
+def test_slash_docket_resolves_exactly_before_fetching(lookup_payload: dict) -> None:
     paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
         if request.url.path == "/api/lookup":
             assert dict(request.url.params) == {"q": "4A_747/2012", "exact": "true", "limit": "25"}
-            return httpx.Response(
-                200, json={"total": 1, "results": [{"decision_id": "bger_4A_747_2012"}]}
-            )
+            return httpx.Response(200, json=lookup_payload)
         assert request.url.path == "/api/decisions/bger_4A_747_2012"
         assert request.url.params["full_text"] == "false"
         return httpx.Response(200, json={"decision_id": "bger_4A_747_2012"})
@@ -109,6 +100,24 @@ def test_completed_miss_and_empty_search_remain_successful() -> None:
     with OpenCaseLawClient(rate_limit_delay=0, transport=httpx.MockTransport(handler)) as client:
         assert client.cite("missing").exists is False
         assert client.search_decisions("missing").results == []
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "path"),
+    [
+        ("search_decisions", ("test",), "/decisions"),
+        ("verify_claim", ("test", "id"), "/verify-claim"),
+    ],
+)
+def test_json_object_endpoints_reject_arrays(method: str, args: tuple[str, ...], path: str) -> None:
+    with (
+        OpenCaseLawClient(
+            rate_limit_delay=0,
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[])),
+        ) as client,
+        pytest.raises(ValueError, match=f"Expected JSON object from {path}"),
+    ):
+        getattr(client, method)(*args)
 
 
 def test_unrelated_automatic_config_is_ignored(

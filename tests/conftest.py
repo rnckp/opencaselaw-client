@@ -1,6 +1,14 @@
 """Require an explicit opt-in before tests contact the public API."""
 
+from pathlib import Path
+
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_config_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a config.yaml in the invoking directory from changing client defaults."""
+    monkeypatch.chdir(tmp_path)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
