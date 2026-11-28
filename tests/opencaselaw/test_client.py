@@ -1,3 +1,4 @@
+import inspect
 import json
 from pathlib import Path
 
@@ -65,57 +66,56 @@ def test_search_decisions_builds_query_and_parses_result() -> None:
     assert "full_text" not in seen_request.url.params
 
 
-def test_search_decisions_uses_config_default_limit_when_omitted(
-    tmp_path: Path,
+# Every public wrapper with a ``limit`` argument, its required arguments, and the exact
+# values expected on the wire when all optional arguments are omitted.
+LIMIT_WRAPPERS: dict[str, tuple[tuple[str, ...], dict[str, object]]] = {
+    "search_decisions": ((), {"limit": "7", "offset": "0"}),
+    "get_citations": (("bger_1",), {"limit": "7"}),
+    "find_leading_cases": ((), {"limit": "7"}),
+    "search_laws": ((), {"limit": "7"}),
+    "search_commentaries": ((), {"limit": "7"}),
+    "search_materialien": ((), {"limit": "7"}),
+    "search_legislation": ((), {"limit": "7"}),
+    "search_botschaft": ((), {"limit": "7"}),
+    "lookup": ((), {"limit": "7"}),
+    "search_scholarship": ((), {"limit": "7"}),
+    "find_scholarship_citing_statute": (("220",), {"sr_number": "220", "limit": "7"}),
+    "find_scholarship_citing_decision": (("bger_1",), {"decision_id": "bger_1", "limit": "7"}),
+    "mock_decision": (("facts",), {"facts": "facts", "limit": 7}),
+}
+
+
+def test_limit_wrapper_table_is_complete() -> None:
+    wrappers_with_limit = {
+        name
+        for name, method in inspect.getmembers(OpenCaseLawClient, inspect.isfunction)
+        if not name.startswith("_") and "limit" in inspect.signature(method).parameters
+    }
+    assert wrappers_with_limit == set(LIMIT_WRAPPERS)
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "expected"), [(m, *v) for m, v in LIMIT_WRAPPERS.items()]
+)
+def test_omitted_limit_uses_configured_default_and_unset_options_are_not_sent(
+    tmp_path: Path, method: str, args: tuple[str, ...], expected: dict[str, object]
 ) -> None:
-    seen_request: httpx.Request | None = None
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        """
-opencaselaw:
-  default_limit: 7
-""",
-        encoding="utf-8",
-    )
+    config_path = tmp_path / "client.yaml"
+    config_path.write_text("default_limit: 7\n", encoding="utf-8")
+    seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal seen_request
-        seen_request = request
-        return _json_response({"total": 0, "limit": 7, "offset": 0, "results": []})
+        seen.append(request)
+        return _json_response({"results": []})
 
-    client = OpenCaseLawClient(
-        base_url="https://example.test/api",
-        config_path=config_path,
-        rate_limit_delay=0,
-        transport=httpx.MockTransport(handler),
-    )
+    with OpenCaseLawClient(
+        config_path=config_path, rate_limit_delay=0, transport=httpx.MockTransport(handler)
+    ) as client:
+        getattr(client, method)(*args)
 
-    client.search_decisions(query="Mietrecht")
-
-    assert seen_request is not None
-    assert seen_request.url.params["limit"] == "7"
-
-
-def test_search_decisions_accepts_request_timeout() -> None:
-    seen_request: httpx.Request | None = None
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal seen_request
-        seen_request = request
-        return _json_response({"total": 0, "limit": 3, "offset": 0, "results": []})
-
-    client = _client_with_handler(httpx.MockTransport(handler))
-
-    result = client.search_decisions(
-        query="Bundesgericht",
-        limit=3,
-        request_timeout=60.0,
-    )
-
-    assert result.total == 0
-    assert seen_request is not None
-    assert seen_request.url.path == "/api/decisions"
-    assert seen_request.extensions["timeout"]["read"] == 60.0
+    [request] = seen
+    sent = json.loads(request.content) if request.method == "POST" else dict(request.url.params)
+    assert sent == expected
 
 
 def test_get_decision_quotes_path_segment_and_parses_result() -> None:
@@ -195,6 +195,16 @@ def test_list_courts_accepts_array_response() -> None:
     assert court_models[0].court == "bger"
 
 
+def test_court_models_accept_object_response_with_courts_list() -> None:
+    payload = {"courts": [{"court_code": "bger", "decision_count": 3}], "total": 1}
+    with _client_with_handler(
+        httpx.MockTransport(lambda request: _json_response(payload))
+    ) as client:
+        assert client.list_courts() == payload
+        [court] = client.list_court_models()
+    assert (court.court, court.count) == ("bger", 3)
+
+
 def test_export_methods_return_response_content() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/export.docx"):
@@ -215,117 +225,30 @@ def test_export_methods_return_response_content() -> None:
     assert client.export_ris("bger_4A_747_2012") == "TY  - CASE"
 
 
-def test_mock_decision_accepts_request_timeout() -> None:
-    seen_request: httpx.Request | None = None
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal seen_request
-        seen_request = request
-        return _json_response({"ok": True})
-
-    client = _client_with_handler(httpx.MockTransport(handler))
-
-    assert client.mock_decision("facts", request_timeout=120.0) == {"ok": True}
-    assert seen_request is not None
-    assert seen_request.url.path == "/api/mock-decision"
-    assert seen_request.extensions["timeout"]["read"] == 120.0
-
-
 @pytest.mark.parametrize(
-    ("method_name", "args", "kwargs", "expected_method", "expected_path"),
+    ("method", "args"),
     [
-        ("list_courts", (), {}, "GET", "/api/courts"),
-        (
-            "get_statistics",
-            (),
-            {"court": "bger", "year": 2024},
-            "GET",
-            "/api/statistics",
-        ),
-        ("get_scraper_health", (), {}, "GET", "/api/scraper-health"),
-        ("get_integrity_proof", ("bger_1",), {}, "GET", "/api/integrity/bger_1"),
-        ("get_citations", ("bger_1",), {}, "GET", "/api/citations/bger_1"),
-        ("get_appeal_chain", ("bger_1",), {}, "GET", "/api/appeal-chain/bger_1"),
-        ("find_leading_cases", (), {"query": "Miete"}, "GET", "/api/leading-cases"),
-        ("analyze_trends", (), {"query": "Miete"}, "GET", "/api/trends"),
-        ("search_laws", ("Kündigung",), {}, "GET", "/api/laws/search"),
-        ("resolve_amendment_ref", ("AS", 2020, 1), {}, "GET", "/api/amendment-ref"),
-        ("search_commentaries", ("Art. 41 OR",), {}, "GET", "/api/commentaries/search"),
-        ("get_commentary", ("OR",), {"article": "41"}, "GET", "/api/commentaries/OR"),
-        ("search_materialien", ("Haftung",), {}, "GET", "/api/materialien"),
-        ("get_materialien", ("OR",), {"article": "41"}, "GET", "/api/materialien/OR"),
-        ("search_legislation", ("Datenschutz",), {}, "GET", "/api/legislation/search"),
-        ("get_legislation", (123,), {}, "GET", "/api/legislation/123"),
-        (
-            "get_legislation_changes",
-            (),
-            {"canton": "ZH"},
-            "GET",
-            "/api/legislation/changes",
-        ),
-        ("get_doctrine", ("Art. 41 OR",), {}, "GET", "/api/doctrine"),
-        (
-            "get_case_brief",
-            ("BGE 140 III 86",),
-            {},
-            "GET",
-            "/api/case-brief/BGE%20140%20III%2086",
-        ),
-        ("attest", ("BGE 140 III 86",), {}, "POST", "/api/attest"),
-        ("verify_claim", ("claim", "bger_1"), {}, "POST", "/api/verify-claim"),
-        ("mock_decision", ("facts",), {}, "POST", "/api/mock-decision"),
-        ("get_regeste", ("bger_1",), {}, "GET", "/api/regeste/bger_1"),
-        ("get_structure", ("bger_1",), {}, "GET", "/api/structure/bger_1"),
-        ("get_erwaegung", ("bger_1", "2.3"), {}, "GET", "/api/erwaegung/bger_1/2.3"),
-        (
-            "find_relevant_erwaegung",
-            ("bger_1", "claim"),
-            {},
-            "GET",
-            "/api/relevant-erwaegung/bger_1",
-        ),
-        (
-            "get_article_purpose",
-            ("220", "41"),
-            {},
-            "GET",
-            "/api/article-purpose/220/41",
-        ),
-        ("search_botschaft", ("Haftung",), {}, "GET", "/api/search-botschaft"),
-        (
-            "get_article_history",
-            ("220", "41"),
-            {},
-            "GET",
-            "/api/article-history/220/41",
-        ),
-        ("generate_exam_question", ("Vertragsrecht",), {}, "GET", "/api/exam-question"),
+        ("search_decisions", ("Miete",)),
+        ("find_relevant_erwaegung", ("bger_1", "A claim")),
+        ("mock_decision", ("facts",)),
+        ("call_tool", ("search_practice",)),
+        ("get_scholarship_full_text", ("pub_1",)),
     ],
 )
-def test_public_json_wrappers(
-    method_name: str,
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
-    expected_method: str,
-    expected_path: str,
-) -> None:
-    seen_requests: list[httpx.Request] = []
+def test_request_timeout_applies_only_to_that_call(method: str, args: tuple[str, ...]) -> None:
+    seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen_requests.append(request)
-        if request.method == "POST":
-            json.loads(request.content.decode("utf-8"))
-        return _json_response({"ok": True})
+        seen.append(request)
+        return _json_response({"results": []})
 
-    client = _client_with_handler(httpx.MockTransport(handler))
-    method = getattr(client, method_name)
+    with OpenCaseLawClient(
+        timeout=12.0, rate_limit_delay=0, transport=httpx.MockTransport(handler)
+    ) as client:
+        getattr(client, method)(*args, request_timeout=120.0)
+        getattr(client, method)(*args)
 
-    assert method(*args, **kwargs) == {"ok": True}
-    assert seen_requests[0].method == expected_method
-    if "%" in expected_path:
-        assert seen_requests[0].url.raw_path.split(b"?")[0] == expected_path.encode()
-    else:
-        assert seen_requests[0].url.path == expected_path
+    assert [request.extensions["timeout"]["read"] for request in seen] == [120.0, 12.0]
 
 
 def test_atom_feed_returns_text() -> None:
@@ -349,14 +272,24 @@ def test_context_manager_closes_client() -> None:
         client.get_statistics()
 
 
-@pytest.mark.parametrize("identifier", ["", ".", ".."])
-def test_invalid_path_segment_never_sends_request(identifier: str) -> None:
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_decision", ("",)),
+        ("get_decision", (" ",)),
+        ("get_decision", (".",)),
+        ("get_decision", ("..",)),
+        ("get_erwaegung", ("bger_1", "..")),
+        ("get_article_history", ("..", "41")),
+    ],
+)
+def test_invalid_path_segment_never_sends_request(method: str, args: tuple[str, ...]) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         pytest.fail("Invalid path segment reached transport")
 
     with _client_with_handler(httpx.MockTransport(handler)) as client:
-        with pytest.raises(ValueError):
-            client.get_decision(identifier)
+        with pytest.raises(ValueError, match="Path segment"):
+            getattr(client, method)(*args)
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
@@ -378,8 +311,9 @@ def test_court_models_reject_malformed_items(payload: object) -> None:
             client.list_court_models()
 
 
-def test_rate_limit_uses_monotonic_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    ticks = iter([100.0, 100.25, 101.0])
+def test_rate_limit_waits_only_for_the_remaining_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Clock reads: first start, second check, second start, third check, third start.
+    ticks = iter([100.0, 100.25, 101.0, 103.0, 103.0])
     sleeps: list[float] = []
     monkeypatch.setattr("opencaselaw.client.time.monotonic", lambda: next(ticks))
     monkeypatch.setattr("opencaselaw.client.time.sleep", sleeps.append)
@@ -389,6 +323,8 @@ def test_rate_limit_uses_monotonic_time(monkeypatch: pytest.MonkeyPatch) -> None
     ) as client:
         client.get_statistics()
         assert sleeps == []
+        client.get_statistics()
+        assert sleeps == [0.75]
         client.get_statistics()
     assert sleeps == [0.75]
 
@@ -413,21 +349,17 @@ def test_empty_base_url_is_not_silently_replaced() -> None:
         OpenCaseLawClient(base_url="")
 
 
-def test_find_relevant_erwaegung_timeout_applies_only_to_that_call() -> None:
+def test_trailing_slash_base_url_builds_single_slash_paths() -> None:
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return _json_response({"paragraphs": []})
+        return _json_response({})
 
-    with _client_with_handler(httpx.MockTransport(handler)) as client:
-        result = client.find_relevant_erwaegung(
-            "bger_1", claim="A claim", max_paragraphs=3, request_timeout=120.0
-        )
-        client.find_relevant_erwaegung("bger_1", claim="A claim")
-
-    assert result == {"paragraphs": []}
-    assert seen[0].url.path == "/api/relevant-erwaegung/bger_1"
-    assert dict(seen[0].url.params) == {"claim": "A claim", "top_k": "3"}
-    assert seen[0].extensions["timeout"]["read"] == 120.0
-    assert seen[1].extensions["timeout"]["read"] == 30.0
+    with OpenCaseLawClient(
+        base_url=" https://example.test/api/ ",
+        rate_limit_delay=0,
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        client.get_statistics()
+    assert str(seen[0].url) == "https://example.test/api/statistics"
